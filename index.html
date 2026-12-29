@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SayHere</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { height: 100dvh; display: flex; flex-direction: column; gap: 14px; padding: 18px;
+         background: #1f3fbf; color: #fff; font: 17px system-ui, sans-serif; }
+  h1 { font-size: 34px; letter-spacing: -1px; }
+  h1 span { display: inline-block; width: 4px; height: 30px; margin-left: 4px; background: #ffd23f;
+            animation: blink 1.1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { h1 span { animation: none; } }
+  textarea { flex: 1; min-height: 0; width: 100%; padding: 16px; border: 0; border-radius: 6px;
+             resize: none; font: 22px/1.5 system-ui, sans-serif; color: #101a3d; background: #fff; }
+  button { padding: 20px; border: 0; border-radius: 40px; font: 700 21px system-ui, sans-serif;
+           background: #ffd23f; color: #101a3d; }
+  button:disabled { opacity: .45; }
+  .row { display: flex; gap: 10px; }
+  .row button { flex: 1; padding: 13px; font-size: 17px; background: #fff; }
+  #mic { background: #fff; } #mic.on { background: #ff6b5e; }
+  :focus-visible { outline: 3px solid #ffd23f; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<h1>SayHere<span></span></h1>
+<p id="status" role="status">Connecting…</p>
+<textarea id="box" maxlength="5000" aria-label="Message" placeholder="Tap Start mic, or type here."></textarea>
+<label><input type="checkbox" id="auto"> Send after a pause</label>
+<div class="row"><button data-key="enter">Enter</button><button data-key="backspace">Backspace</button><button data-key="undo">Undo</button></div>
+<button id="mic">Start mic</button>
+<button id="send" disabled>Send to laptop</button>
+<script>
+const token = location.hash.slice(1);
+const box = document.getElementById('box');
+const button = document.getElementById('send');
+const status = document.getElementById('status');
+let online = false, busy = false, holdUntil = 0;
+
+const refresh = () => button.disabled = busy || !online || !box.value.trim();
+const say = (text, ms = 0) => { status.textContent = text; holdUntil = Date.now() + ms; };
+
+async function call(path, body) {
+  const res = await fetch(path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'X-Token': token, 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(body ? 30000 : 3000)
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(typeof data.detail === 'string' ? data.detail : 'The laptop refused the message');
+  }
+}
+
+async function ping() {
+  if (busy) return;
+  try {
+    await call('/ping');
+    online = true;
+    if (Date.now() > holdUntil) say('Connected to your laptop');
+  } catch (e) {
+    online = false;
+    say(e.message === 'Scan the QR code again' ? e.message : 'Can’t reach the laptop. Check the Wi-Fi and the server.');
+  }
+  refresh();
+}
+
+let timer;
+const auto = document.getElementById('auto');
+function changed() {
+  refresh();
+  clearTimeout(timer);
+  if (auto.checked && box.value.trim()) timer = setTimeout(send, 2500);
+}
+
+async function send() {
+  clearTimeout(timer);
+  if (busy || !box.value.trim()) return;
+  const sent = box.value;
+  busy = true; refresh(); say('Sending…');
+  try {
+    await call('/send', { text: sent });
+    if (box.value.startsWith(sent)) box.value = box.value.slice(sent.length).trimStart();
+    say('Sent', 2500);
+    busy = false; changed(); return;
+  } catch (e) {
+    say('Not confirmed: ' + e.message + '. Check the laptop before resending.', 8000);
+  }
+  busy = false; refresh();
+}
+
+button.onclick = send;
+box.oninput = auto.onchange = changed;
+
+for (const b of document.querySelectorAll('[data-key]')) b.onclick = async () => {
+  if (busy) return;
+  busy = true; refresh();
+  try { await call('/key/' + b.dataset.key, {}); say(b.textContent + ' done', 1500); }
+  catch (e) { say(e.message, 4000); }
+  busy = false; changed();
+};
+
+const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+const mic = document.getElementById('mic');
+let listening = false, recognition;
+function showMic() {
+  mic.textContent = listening ? 'Stop mic' : 'Start mic';
+  mic.classList.toggle('on', listening);
+}
+function listen() {
+  recognition = new Speech();  // one phrase per session avoids repeated words on Android
+  recognition.lang = navigator.language;
+  recognition.interimResults = true;
+  recognition.onresult = e => {
+    const result = e.results[e.results.length - 1];
+    const words = result[0].transcript;
+    clearTimeout(timer);
+    if (!result.isFinal) return say(words, 1500);
+    box.value = (box.value + ' ' + words).trim();
+    changed();
+  };
+  recognition.onerror = e => {
+    if (e.error === 'no-speech') return;
+    listening = false;
+    say('Mic stopped: ' + e.error, 6000);
+  };
+  recognition.onend = () => { if (listening) listen(); else { showMic(); changed(); } };
+  recognition.start();
+}
+mic.onclick = () => {
+  if (!Speech) return say('This browser has no speech input. Use Chrome.', 6000);
+  listening = !listening;
+  showMic();
+  if (listening) listen(); else recognition.stop();
+};
+ping();
+setInterval(ping, 4000);
+</script>
+</body>
+</html>
