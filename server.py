@@ -20,7 +20,10 @@ from pydantic import BaseModel, Field
 from typer import press, type_text
 
 PORT = 8765
-TOKEN = secrets.token_urlsafe(16)  # new on every start
+TOKEN_FILE = Path(__file__).with_name("token.txt")
+if not TOKEN_FILE.exists():  # delete the file to disconnect old phones
+    TOKEN_FILE.write_text(secrets.token_urlsafe(16))
+TOKEN = TOKEN_FILE.read_text().strip()
 PAGE = Path(__file__).with_name("index.html")
 lock = threading.Lock()  # one action types at a time
 last_length = 0  # size of the last message, for Undo
@@ -39,6 +42,14 @@ def check_token(x_token: str = Header("")):
 @app.get("/")
 def page():
     return FileResponse(PAGE)
+
+
+def asset(name: str):
+    app.get("/" + name)(lambda: FileResponse(PAGE.with_name(name)))
+
+
+for name in ("manifest.json", "sw.js", "icon-192.png", "icon-512.png"):
+    asset(name)
 
 
 @app.get("/ping", dependencies=[Depends(check_token)])
@@ -81,24 +92,44 @@ def key(name: str):
 
 
 def certificate(ip: str):
-    """Self-signed HTTPS certificate, which phone browsers need for the mic."""
+    """A private authority for this one address, so Chrome fully trusts the page."""
     folder = Path(__file__).parent
-    cert_file, key_file = folder / f"cert-{ip}.pem", folder / f"key-{ip}.pem"
-    if not (cert_file.exists() and key_file.exists()):
-        private = ec.generate_private_key(ec.SECP256R1())
-        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "SayHere")])
+    ca_file = folder / f"sayhere-ca-{ip}.crt"
+    cert_file, key_file = folder / f"server-{ip}.pem", folder / f"serverkey-{ip}.pem"
+    if not all(f.exists() for f in (ca_file, cert_file, key_file)):
+        ca_key = ec.generate_private_key(ec.SECP256R1())  # never saved to disk
+        key = ec.generate_private_key(ec.SECP256R1())
+        ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"SayHere {ip}")])
+        host = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, ip)])
+        address = ipaddress.ip_address(ip)
         now = datetime.datetime.now(datetime.timezone.utc)
-        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-                .public_key(private.public_key()).serial_number(x509.random_serial_number())
-                .not_valid_before(now - datetime.timedelta(days=1))
-                .not_valid_after(now + datetime.timedelta(days=365))
-                .add_extension(x509.SubjectAlternativeName(
-                    [x509.IPAddress(ipaddress.ip_address(ip))]), critical=False)
-                .sign(private, hashes.SHA256()))
-        cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-        key_file.write_bytes(private.private_bytes(
-            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption()))
+
+        def build(subject, public):
+            return (x509.CertificateBuilder().subject_name(subject).issuer_name(ca_name)
+                    .public_key(public).serial_number(x509.random_serial_number())
+                    .not_valid_before(now - datetime.timedelta(days=1))
+                    .not_valid_after(now + datetime.timedelta(days=365)))
+
+        usage = dict.fromkeys(("content_commitment", "key_encipherment", "data_encipherment",
+                               "key_agreement", "encipher_only", "decipher_only",
+                               "digital_signature", "crl_sign"), False)
+        ca = (build(ca_name, ca_key.public_key())
+              .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+              .add_extension(x509.KeyUsage(key_cert_sign=True, **usage), critical=True)
+              .add_extension(x509.NameConstraints(
+                  [x509.IPAddress(ipaddress.ip_network(f"{ip}/32"))], None), critical=True)
+              .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), False)
+              .sign(ca_key, hashes.SHA256()))
+        leaf = (build(host, key.public_key())
+                .add_extension(x509.SubjectAlternativeName([x509.IPAddress(address)]), False)
+                .add_extension(x509.ExtendedKeyUsage([x509.ExtendedKeyUsageOID.SERVER_AUTH]), False)
+                .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), False)
+                .sign(ca_key, hashes.SHA256()))
+        pem = serialization.Encoding.PEM
+        ca_file.write_bytes(ca.public_bytes(pem))
+        cert_file.write_bytes(leaf.public_bytes(pem))
+        key_file.write_bytes(key.private_bytes(
+            pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     return str(cert_file), str(key_file)
 
 
